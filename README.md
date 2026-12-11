@@ -5,7 +5,8 @@ A company-style data engineering assignment using real, anonymized Brazilian mar
 ## Open first
 - Download and extract the [full project ZIP](OrderReliability.zip) for the Python pipeline, SQL, tests, sample report and instructions.
 - Open [Fulfillment_Dashboard.html](Fulfillment_Dashboard.html) locally after downloading it for the completed historical report.
-- Download [Instant_Data_Profiler.html](Instant_Data_Profiler.html) and open it in a desktop browser, then choose or drop a UTF-8 CSV, TSV, or JSON file (up to 10 MB). Results are calculated locally as soon as it is read. The tool profiles tabular data; it cannot infer a company's KPIs from an arbitrary file. Export Excel as CSV first. The sample button lets you try it without a file.
+- Download [Instant_Data_Profiler.html](Instant_Data_Profiler.html) and open it in a desktop browser, then choose or drop a UTF-8 CSV, TSV, or JSON file (up to 200 MB (200,000,000 bytes)). The file is read in chunks and profiled locally with a progress indicator; nothing is sent to a server. The tool profiles tabular data; it cannot infer a company's KPIs from an arbitrary file. Export Excel as CSV first. The sample button lets you try it without a file.
+  For very wide datasets, the browser shows the first 200 columns; the downloadable report includes all columns. After the duplicate tracker reaches its memory budget, the tool reports a verified minimum instead of claiming an exact duplicate count.
 
 ## Engineer's assignment
 1. Land the original ZIP (keep the archive immutable). Ingest four feeds: orders, buyers, order items and payments.
@@ -36,7 +37,7 @@ Optional profiler logic tests: **node tests/profiler.test.cjs**. The report comm
 - July replay skipped **31** unchanged partitions. A simulated error on 15 July rolled back and preserved **152** orders; the forced retry published the same 152 orders.
 - Full payment totals matched exactly between source and final fact: **R$16,008,872.12** in recorded payments, not recognized revenue.
 - Buyer state SP had **1,820** late orders (4.49%); RJ had **1,495** (12.11%). Start with SP for volume and inspect RJ for rate. This suggests where to investigate, not why deliveries arrived late.
-- The separate 10 MB upload profiler was verified on the original **103,886-row** Olist payments CSV, plus automated parsing checks.
+- The original upload profiler was verified on the original **103,886-row** Olist payments CSV, plus automated parsing checks.
 
 ## Plain-English interview note
 A daily source export often has several lines for a single order. Joining two item rows directly to two payment rows yields four rows and can overstate totals. I aggregate each feed first, then join it to the order. Before publishing I compare counts and total payment cents against the source. I can explain exactly why rerunning a date does not add duplicates and show a failure/recovery in the run log.

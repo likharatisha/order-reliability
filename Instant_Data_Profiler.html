@@ -3,13 +3,13 @@
 *{box-sizing:border-box}body{margin:0;background:#edf4f6;color:#112f3b;font:15px system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:24px 15px 35px}header{background:#143d49;color:#fff;padding:27px;border-radius:19px}h1{font-size:clamp(1.9rem,6vw,3rem);margin:6px 0}header small{color:#9bebd5;letter-spacing:.08em}section{background:#fff;border:1px solid #d4e0e4;border-radius:12px;padding:16px;margin:12px 0}.drop{border:2px dashed #88a6a8;text-align:center;padding:27px}.drop.hover{background:#d8f5ec}h2{margin:.2em 0}.grid{display:flex;gap:8px;flex-wrap:wrap}.card{border:1px solid #d4e0e4;flex:1 1 125px;border-radius:10px;padding:11px}.card b{display:block;font-size:1.45rem;color:#087061}.scroll{overflow:auto}table{border-collapse:collapse;width:100%}th,td{padding:8px;text-align:left;border-bottom:1px solid #d4e0e4;max-width:250px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}th{background:#eaf4f2}button{margin:8px 3px 0;background:#087061;color:#fff;padding:8px 12px;border:0;border-radius:6px;font:inherit;cursor:pointer}button:disabled{opacity:.55}#status{color:#244d59}
 </style>
 <main><header><small>ORDERRELIABILITY / AD HOC DATA QUALITY</small><h1>Instant Data Profiler</h1><p>Preview an unfamiliar tabular export before it enters your pipeline.</p></header>
-<section class="drop" id="drop"><label for="file"><b>Drop one file here or browse</b></label><p><input id="file" type="file" accept=".csv,.tsv,.json,text/csv,application/json"></p>
-<small>CSV, TSV, or JSON (up to 10 MB). Files are processed in this browser, not sent to a server. Export Excel sheets as CSV first.</small><br>
-<button id="sample">Try a sample</button> <button id="download" disabled>Download quality report</button><p id="status" role="status">No file loaded yet.</p>
-</section><section id="res" hidden><h2>Data quality summary</h2><div class="grid" id="cards"></div><p>Blank values are nulls or blank text. Duplicates compare complete rows. Malformed rows are excluded from profiling.</p>
+<section class="drop" id="drop"><label for="file"><b>Drop one file here or browse</b></label><p><input id="file" type="file" accept=".csv,.tsv,.json,text/csv,text/tab-separated-values,application/json"></p>
+<small>CSV, TSV, or JSON (up to 200 MB). Files are processed in this browser, not sent to a server. Export Excel sheets as CSV first.</small><br>
+<button id="sample">Try a sample</button> <button id="download" disabled>Download quality report</button><progress id="progress" max="100" value="0" hidden aria-label="File profiling progress"></progress><p id="status" role="status">No file loaded yet.</p>
+</section><section id="res" hidden><h2>Data quality summary</h2><div class="grid" id="cards"></div><p>Blank values are nulls or blank text. Duplicate checks compare complete rows; very large sets can show a verified minimum. Malformed rows are excluded from profiling.</p>
 <h2>Column profile</h2><div class="scroll" id="columns"></div>
 <h2>First 10 valid rows</h2><div class="scroll" id="preview"></div></section>
-</main><script>"use strict";
+</main><script id="profiler-core">"use strict";
 function parseDelimited(text, delimiter) {
   text=text.replace(/^\uFEFF/,"");
   const rows=[];let fields=[], field="", quoted=false, afterQuote=false;
@@ -75,7 +75,163 @@ function profileRows(table){
     return {name:col.name,type:types.length?types.join(" / "):"Empty",missing:col.missing,missingPercent:values.length?100*col.missing/values.length:0,numericMin:numeric?col.min:null,numericMax:numeric?col.max:null,numericMean:numeric?col.sum/col.n:null};
   }),preview:values.slice(0,10)};
 }
-if(typeof module!=="undefined")module.exports={parseDelimited,fromJson,profileRows};
+
+
+/* Chunked profiling: no full-file text or array of all rows. */
+const MAX_UPLOAD_BYTES=200_000_000, CHUNK_BYTES=512*1024;
+function delimitedStream(delimiter, onRow){
+  let fields=[], value="", quoted=false, closing=false, skipLF=false;
+  const cell=()=>{ fields.push(value); value=""; closing=false; };
+  const row=()=>{ cell(); if(fields.length>1||fields[0]!=="")onRow(fields); fields=[]; };
+  return {
+    write(text){
+      for(let i=0;i<text.length;i++){
+        const c=text[i];
+        if(skipLF){skipLF=false;if(c==="\n")continue;}
+        if(quoted){
+          if(c==='"'){quoted=false;closing=true;}else value+=c;
+          continue;
+        }
+        if(closing&&c==='"'){value+='"';closing=false;quoted=true;continue;}
+        if(c===delimiter){cell();continue;}
+        if(c==="\n"||c==="\r"){row();skipLF=c==="\r";continue;}
+        if(closing)throw Error("Unexpected characters after a quoted field. Check the delimiter and CSV quotes.");
+        if(c==='"'&&value===""){quoted=true;continue;}
+        value+=c;
+      }
+    },
+    finish(){if(quoted)throw Error("Unclosed quoted field.");if(fields.length||value||closing)row();}
+  };
+}
+function jsonRecordStream(onValue){
+  let stage="root", array=false, active=false, kind="", parts=[], depth=0, inString=false, escape=false;
+  const whitespace=c=>c===" "||c==="\t"||c==="\r"||c==="\n";
+  function emit(text){
+    const record=parts.length?parts.join("")+text:text;
+    let value;
+    try{value=JSON.parse(record);}catch{throw Error("Invalid JSON record. Check the file syntax.");}
+    parts=[];active=false;stage=array?"separator":"done";onValue(value);
+  }
+  return {
+    write(text){
+      let start=active?0:-1;
+      for(let i=0;i<text.length;i++){
+        const c=text[i];
+        if(active){
+          if(inString){
+            if(escape)escape=false;
+            else if(c==="\\")escape=true;
+            else if(c==='"'){
+              inString=false;
+              if(kind==="string"){emit(text.slice(start,i+1));start=-1;}
+            }
+            continue;
+          }
+          if(kind==="primitive"){
+            if(whitespace(c)||c===","||c==="]"){emit(text.slice(start,i));start=-1;i--;}
+            continue;
+          }
+          if(c==='"'){inString=true;continue;}
+          if(c==="{"||c==="[")depth++;
+          else if(c==="}"||c==="]"){if(--depth===0){emit(text.slice(start,i+1));start=-1;}}
+          continue;
+        }
+        if(whitespace(c))continue;
+        if(stage==="root"){
+          if(c==="["){array=true;stage="first";continue;}
+          if(c!=="{")throw Error("JSON must contain an object or a non-empty array of objects.");
+        }else if(stage==="separator"){
+          if(c===","){stage="required";continue;}
+          if(c==="]"){stage="done";continue;}
+          throw Error("Expected a comma or closing bracket after the JSON record.");
+        }else if(stage==="first"&&c==="]"){stage="done";continue;}
+        else if(stage==="done")throw Error("Unexpected data after the JSON document.");
+        start=i;active=true;escape=false;
+        if(c==="{"||c==="["){kind="compound";depth=1;inString=false;}
+        else if(c==='"'){kind="string";inString=true;}
+        else{kind="primitive";inString=false;}
+      }
+      if(active&&start>=0)parts.push(text.slice(start));
+    },
+    finish(){if(active||stage!=="done")throw Error("Incomplete JSON document.");}
+  };
+}
+function boundedProfile(json, opts={}){
+  let rows=0, bad=0, dup=0, retained=0, limited=false, header, missingCells=0;
+  const cols=new Map(), first=[], seen=new Set();
+  const maxKeys=opts.maxKeys??100000, maxUnits=opts.maxUnits??8_000_000;
+  const previewCell=v=>{if(v==null)return null;const t=typeof v==="object"?JSON.stringify(v):String(v);return t.length<=512?t:t.slice(0,512)+"…";};
+  function column(name){
+    let col=cols.get(name);
+    if(!col){col={name,present:0,types:new Set(),min:Infinity,max:-Infinity,sum:0,n:0};cols.set(name,col);}
+    return col;
+  }
+  function add(name,v){
+    const c=column(name);
+    if(missing(v))return;
+    c.present++;const type=cellType(v);c.types.add(type);
+    if(type==="Integer"||type==="Decimal"){const n=Number(v);c.min=Math.min(c.min,n);c.max=Math.max(c.max,n);c.sum+=n;c.n++;}
+  }
+  function duplicate(k){
+    if(seen.has(k)){dup++;return;}
+    if(seen.size>=maxKeys||retained+k.length>maxUnits){limited=true;return;}
+    seen.add(k);retained+=k.length;
+  }
+  return {
+    row(v){
+      if(json){
+        if(v===null||typeof v!=="object"||Array.isArray(v)){bad++;return;}
+        const keys=Object.keys(v);
+        for(const k of keys)add(k,v[k]);
+        // Preserve equality of explicit null and a missing property, as in the original normalized rows.
+        duplicate(stable(Object.fromEntries(keys.filter(k=>v[k]!==null).map(k=>[k,v[k]]))));
+        if(first.length<10)first.push(new Map(keys.slice(0,200).map(k=>[k,previewCell(v[k])])));
+      }else{
+        if(!header){
+          header=v.map(s=>s.trim());
+          if(header.some(s=>!s)||new Set(header).size!==header.length)throw Error("Headers must be non-empty and unique.");
+          for(const k of header)column(k);
+          return;
+        }
+        if(v.length!==header.length){bad++;return;}
+        for(let i=0;i<v.length;i++)add(header[i],v[i]);
+        duplicate(JSON.stringify(v));
+        if(first.length<10)first.push(v.slice(0,200).map(previewCell));
+      }
+      rows++;
+    },
+    finish(){
+      if(json&&!rows)throw Error("No JSON records found.");
+      if(json&&!cols.size)throw Error("JSON contains no columns.");
+      if(!json&&!header)throw Error("No header row found.");
+      const keys=[...cols.keys()], previewHeaders=keys.slice(0,200);
+      const columnsProfile=[...cols.values()].map(c=>{
+        const types=[...c.types], numeric=c.n>0&&types.every(t=>t==="Integer"||t==="Decimal")&&Number.isFinite(c.sum);
+        const missing=rows-c.present;missingCells+=missing;
+        return {name:c.name,type:types.length?types.join(" / "):"Empty",missing,missingPercent:rows?100*missing/rows:0,numericMin:numeric?c.min:null,numericMax:numeric?c.max:null,numericMean:numeric?c.sum/c.n:null};
+      });
+      return {rows,malformedRows:bad,columns:keys.length,duplicateRows:dup,duplicateCountMode:limited?"lower-bound":"exact",missingCells,columnsProfile,previewHeaders,preview:json?first.map(r=>previewHeaders.map(k=>r.get(k)??null)):first};
+    }
+  };
+}
+async function profileBlob(file, extension, progress=()=>{}, options={}){
+  if(file.size>MAX_UPLOAD_BYTES)throw Error("File exceeds 200 MB (200,000,000 bytes).");
+  if(!["csv","tsv","json"].includes(extension))throw Error("Choose a CSV, TSV, or JSON file.");
+  const json=extension==="json", state=boundedProfile(json,options);
+  const parser=json?jsonRecordStream(state.row):delimitedStream(extension==="tsv"?"\t":",",state.row);
+  const decoder=new TextDecoder(), chunk=options.chunkBytes??CHUNK_BYTES;
+  let nextProgress=0;
+  for(let start=0;start<file.size;start+=chunk){
+    if(options.cancelled?.())throw Error("Cancelled.");
+    const end=Math.min(start+chunk,file.size);
+    parser.write(decoder.decode(await file.slice(start,end).arrayBuffer(),{stream:true}));
+    if(end>=nextProgress||end===file.size){progress(end,file.size);nextProgress=end+2*1024*1024;}
+    if(options.yieldEveryChunk)await new Promise(ok=>setTimeout(ok,0));
+  }
+  parser.write(decoder.decode());parser.finish();return state.finish();
+}
+
+if(typeof module!=="undefined")module.exports={parseDelimited,fromJson,profileRows,profileBlob,MAX_UPLOAD_BYTES};
 </script>
 <script>
 "use strict";
@@ -83,20 +239,38 @@ const el=id=>document.getElementById(id), nf=new Intl.NumberFormat("en",{maximum
 function element(t,s,p){const n=document.createElement(t);n.textContent=s;if(p)p.append(n);return n;}
 function fillTable(node,headers,rows){node.replaceChildren();const t=element("table","",node), h=element("tr","",element("thead","",t)), b=element("tbody","",t);
 for(const v of headers)element("th",v,h);for(const row of rows){const r=element("tr","",b);for(const v of row){const s=v==null?"—":typeof v==="object"?JSON.stringify(v):String(v);const c=element("td",s,r);c.title=s;}}}
-let latest, seq=0;
-function render(t,label){const p=profileRows(t);const {preview,...meta}=p;latest=meta;el("res").hidden=false;el("download").disabled=false;el("cards").replaceChildren();
+let latest, seq=0, worker, workerCleanup;
+function stop(){workerCleanup?.();}
+function render(p,label){
+const {preview,previewHeaders,...meta}=p;latest=meta;el("progress").hidden=true;el("res").hidden=false;el("download").disabled=false;el("cards").replaceChildren();
 for(const [title,val] of [["Valid rows",p.rows],["Columns",p.columns],["Missing cells",p.missingCells],["Duplicate rows",p.duplicateRows],["Malformed rows",p.malformedRows]]){
-const c=element("div","",el("cards"));c.className="card";element("small",title,c);element("b",nf.format(val),c);}
-fillTable(el("columns"),["Column","Types","Missing","Missing %","Min","Max","Mean"],p.columnsProfile.map(c=>[c.name,c.type,c.missing,nf.format(c.missingPercent)+"%",...[c.numericMin,c.numericMax,c.numericMean].map(x=>x==null?null:nf.format(x))]));
-fillTable(el("preview"),t.header,preview);el("status").textContent="Profile ready: "+label+".";}
-async function load(f){if(!f)return;const n=++seq;latest=null;el("res").hidden=true;el("download").disabled=true;el("status").textContent="Reading "+f.name+"…";
-try{if(f.size>10*1024*1024)throw Error("File exceeds 10 MB.");
-const ext=f.name.split(".").pop().toLowerCase();if(!["csv","tsv","json"].includes(ext))throw Error("Choose a CSV, TSV, or JSON file.");
-const text=await f.text();if(n!==seq)return;
-render(ext==="json"?fromJson(JSON.parse(text.replace(/^\uFEFF/,""))):parseDelimited(text,ext==="tsv"?"\t":","),f.name);
-}catch(err){if(n===seq)el("status").textContent="Could not profile this file. "+err.message;}}
-el("file").addEventListener("change",e=>load(e.target.files[0]));
+const c=element("div","",el("cards"));c.className="card";element("small",title,c);element("b",(title==="Duplicate rows"&&p.duplicateCountMode==="lower-bound"?"≥ ":"")+nf.format(val),c);}
+fillTable(el("columns"),["Column","Types","Missing","Missing %","Min","Max","Mean"],p.columnsProfile.slice(0,200).map(c=>[c.name,c.type,c.missing,nf.format(c.missingPercent)+"%",...[c.numericMin,c.numericMax,c.numericMean].map(x=>x==null?null:nf.format(x))]));
+fillTable(el("preview"),previewHeaders,preview);
+el("status").textContent="Profile ready: "+label+"."+(p.duplicateCountMode==="lower-bound"?" Duplicate count is a verified minimum; matching is memory-bounded.":"")+(p.columns>200?" Showing the first 200 columns; download the report for all column statistics.":"");
+}
+async function load(f){
+if(!f)return;const n=++seq;stop();latest=null;el("res").hidden=true;el("download").disabled=true;el("progress").hidden=false;el("progress").value=0;
+el("status").textContent="Reading "+f.name+"…";
+const ext=f.name.split(".").pop().toLowerCase();
+const progress=(done,total)=>{if(n!==seq)return;el("progress").value=total?100*done/total:0;el("status").textContent="Reading "+f.name+"… "+Math.floor(el("progress").value)+"%";};
+const failed=err=>{if(n===seq){el("progress").hidden=true;el("status").textContent="Could not profile this file. "+err.message;}};
+const fallback=()=>profileBlob(f,ext,progress,{yieldEveryChunk:true,cancelled:()=>n!==seq}).then(p=>{if(n===seq)render(p,f.name);}).catch(failed);
+if(f.size>MAX_UPLOAD_BYTES){failed(new Error("File exceeds 200 MB (200,000,000 bytes)."));return;}
+if(!["csv","tsv","json"].includes(ext)){failed(new Error("Choose a CSV, TSV, or JSON file."));return;}
+let url;
+try {
+  const code=el("profiler-core").textContent+"\nself.onmessage=async({data:{file,ext}})=>{try{const result=await profileBlob(file,ext,(a,b)=>self.postMessage({progress:[a,b]}));self.postMessage({result});}catch(e){self.postMessage({error:e.message});}};";
+  url=URL.createObjectURL(new Blob([code],{type:"text/javascript"}));worker=new Worker(url);
+}catch{if(url)URL.revokeObjectURL(url);return fallback();}
+const own=worker;
+const end=()=>{own.terminate();if(worker===own){worker=null;workerCleanup=null;}URL.revokeObjectURL(url);};workerCleanup=end;
+own.onmessage=({data})=>{if(n!==seq){end();return;}if(data.progress){progress(...data.progress);return;}end();if(data.error)failed(new Error(data.error));else render(data.result,f.name);};
+own.onerror=event=>{event.preventDefault();end();if(n===seq)fallback();};
+own.postMessage({file:f,ext});
+}
+el("file").addEventListener("change",e=>{const f=e.target.files[0];e.target.value="";load(f);});
 for(const name of ["dragover","dragleave","drop"])el("drop").addEventListener(name,e=>{e.preventDefault();el("drop").classList.toggle("hover",name==="dragover");if(name==="drop")load(e.dataTransfer.files[0]);});
-el("sample").addEventListener("click",()=>{seq++;render(parseDelimited("order_id,state,value\n01,SP,100.00\n02,RJ,\n03,MG,75.50\n03,MG,75.50",","),"synthetic sample");});
+el("sample").addEventListener("click",()=>load(new File(["order_id,state,value\n01,SP,100.00\n02,RJ,\n03,MG,75.50\n03,MG,75.50"],"sample.csv",{type:"text/csv"})));
 el("download").addEventListener("click",()=>{if(!latest)return;const url=URL.createObjectURL(new Blob([JSON.stringify(latest,null,2)],{type:"application/json"}));const a=element("a","",document.body);a.href=url;a.download="data_quality_report.json";a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);});
 </script></html>
